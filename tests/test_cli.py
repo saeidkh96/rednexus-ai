@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import time
 
 import httpx
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -117,9 +119,8 @@ def test_manifest_grant_upgrade_is_scoped_and_audited(tmp_path):
         assert db.execute("SELECT count(*) FROM nx_events WHERE kind LIKE '%local_admin_grants_synced%'").fetchone()[0] == 2
 
 
-def test_launcher_starts_api_worker_and_reports_duplicate_worker(tmp_path):
-    import signal
-    import pytest
+@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
+def test_launcher_starts_api_worker_and_reports_duplicate_worker(tmp_path, stop_signal):
     if os.name == "nt":
         pytest.skip("POSIX signal-based launcher smoke; Windows launcher is a target gate")
     with socket.socket() as probe:
@@ -129,8 +130,12 @@ def test_launcher_starts_api_worker_and_reports_duplicate_worker(tmp_path):
            "NEXUS_MANIFEST": str(ROOT / 'config/projects.json')}
     base = [sys.executable, '-m', 'rednexus.platform.cli']
     with (tmp_path / 'launcher.log').open('w') as log:
-        process = subprocess.Popen(base + ['launch', '--port', str(port)], cwd=ROOT, env=env,
-                                   stdout=log, stderr=log)
+        # Reproduce a launcher started as a background job with SIGINT ignored.
+        command = [sys.executable, "-c", (
+            "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            "os.execv(sys.executable, sys.argv[1:])"
+        ), *base, "launch", "--port", str(port)]
+        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
             with httpx.Client(timeout=1, trust_env=False) as client:
                 for _ in range(100):
@@ -152,7 +157,15 @@ def test_launcher_starts_api_worker_and_reports_duplicate_worker(tmp_path):
             assert duplicate.returncode != 0
             assert 'already owns' in duplicate.stderr
         finally:
-            process.send_signal(signal.SIGINT)
-            process.wait(timeout=20)
+            process.send_signal(stop_signal)
+            try:
+                assert process.wait(timeout=25) == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    assert "worker_stopped" in (tmp_path / "launcher.log").read_text()
+    with socket.socket() as probe:
+        assert probe.connect_ex(("127.0.0.1", port)) != 0
     with sqlite3.connect(tmp_path / 'launch.db') as db:
         assert db.execute("SELECT count(*) FROM nx_worker_heartbeats WHERE status='running'").fetchone()[0] == 0
