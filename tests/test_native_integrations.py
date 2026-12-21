@@ -126,6 +126,8 @@ def test_supplied_source_native_endpoint(project, name, tmp_path):
                     pytest.fail('Source endpoint did not start')
             raw = dict(next(s for s in SPECS if s['name'] == name))
             raw['endpoint'] = origin + httpx.URL(raw['endpoint']).path
+            if raw.get('health_endpoint'):
+                raw['health_endpoint'] = origin + httpx.URL(raw['health_endpoint']).path
             if project == 'redforge':
                 raw['resource_binding'] = str(repo)
             reg = registry(raw)
